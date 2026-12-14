@@ -47,7 +47,7 @@ curl http://localhost:8000/health
 
 The first start trains a model from the Kaggle file and saves it in the `ml_models` volume. After a restart the service loads the saved model and skips training.
 
-**6. Import the workflow** in n8n (Import from File, pick `n8n/Fraud detection.json`). Re-select your Postgres credential if n8n asks, then activate it.
+**6. Import the workflow** in n8n (Import from File, pick `n8n/Fraud detection.json`). Re-select your Postgres credential if n8n asks, then activate it. The workflow uses node versions that n8n 1.x already supports (tested on n8n 1.123), so it imports on older and newer instances.
 
 > If you would rather not use a shared network, change the node URL to `http://host.docker.internal:8000/predict`. On Linux you also need `--add-host=host.docker.internal:host-gateway` on the n8n container.
 
@@ -107,18 +107,20 @@ Each confirmed claim counts 3 times as much as a Kaggle row (`LABEL_WEIGHT`). Th
 | Feature | From the form | From Kaggle |
 |---|---|---|
 | `claim_amount` | claimAmount | total_claim_amount x `AMOUNT_SCALE` |
-| `is_major` | claimType = "major" | incident_severity is Major Damage or Total Loss |
+| `is_major` | claimType = "major" | incident_severity is Major Damage |
 | `kw_explicit_fraud` | staged, fake, fraud, fabricated, false | not available (see keyword prior) |
 | `kw_duplicate` | duplicate, already claimed | not available (see keyword prior) |
-| `kw_no_evidence` | "no evidence" | no police report and 0 witnesses (proxy) |
+| `kw_no_evidence` | "no evidence" | not available (see keyword prior) |
 
 **Algorithm.** XGBoost, 200 trees of depth 2, `scale_pos_weight` for the roughly 25% fraud rate. Monotone constraints mean every feature can only raise the score, so a larger amount or a suspicious keyword never lowers risk. That matters on a dataset of about 1,000 rows. 20% of the real rows are held out for the test metrics, and the model that goes live is then refit on all of them.
 
-**Keyword prior.** The Kaggle data has no description text, so it cannot teach the keyword features anything. To keep descriptions counting from day one, training copies 20% of fraud rows and 2% of genuine rows with each keyword flag switched on. This encodes one assumption: that wording like this is about 10 times more common in fraud. The copies are never used for evaluation. Once you have a few hundred labelled claims, set `KEYWORD_PRIOR=false` so the model relies only on real evidence.
+**Keyword prior.** The Kaggle data has no description text, so it cannot teach the keyword features anything. To keep descriptions counting from day one, training copies 20% of fraud rows and 2% of genuine rows with each of the three keyword flags switched on. This encodes one assumption: that wording like this is about 10 times more common in fraud. The copies are never used for evaluation. Once you have a few hundred labelled claims, set `KEYWORD_PRIOR=false` so the model relies only on real evidence.
 
 ## Things to know
 
 - **Currency.** Kaggle amounts are in USD and range from about 100 to 115,000. If your form takes INR, set `AMOUNT_SCALE` (for example `83`) so amounts are on the same scale. Otherwise the model will read almost every INR claim as "very large".
-- **Expected accuracy.** With only amount and severity, the model is a modest first screen. On the Kaggle data, expect a test ROC-AUC of roughly 0.7 to 0.75 (check `/health` after the first start). It improves as labelled claims build up.
+- **Accuracy.** Measured with 5-fold cross-validation repeated 5 times on the Kaggle data: ROC-AUC 0.78 (±0.04), precision 0.61 and recall 0.68 at a score of 50. The single 80/20 split shown in `/health` gives ROC-AUC 0.80. It improves as labelled claims build up.
+- **Why Total Loss is not "major".** In the Kaggle data 61% of Major Damage claims are fraud, but only 13% of Total Loss claims, the same rate as Minor Damage. Counting Total Loss as major held ROC-AUC at 0.69, so only Major Damage maps to `is_major` now. The trade-off: most claims marked major on the form now score HIGH and go to review, because that is what the training data says about them.
+- **Why "no evidence" uses the keyword prior.** The old proxy (no police report and no witnesses) is fraud 26% of the time against 25% otherwise, so it taught the model the phrase means nothing. It is now seeded the same way as the other keywords.
 - **Probabilities are skewed upward.** Because of `scale_pos_weight`, the model leans toward flagging fraud, which is what you want for triage. Read `fraud_score` as a risk score, not a calibrated probability.
-- **Existing workflow bug, left untouched.** In "Respond to Webhook", values like `"={{ $json.claim_id }}"` have an extra `=` inside the quotes, so the lookup API returns `"=CLM123"`. Removing the inner `=` fixes it.
+- **Claim tracking API.** The lookup query passes `claimId` as a query parameter (`$1`), so input like `x' OR '1'='1` cannot change the SQL. The response is built with `JSON.stringify`, so values come back clean (`"CLM123"`, not `"=CLM123"`) and descriptions with quotes do not break the JSON. An unknown ID returns `{"success": false, "message": "Claim not found"}`.
