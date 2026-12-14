@@ -28,7 +28,10 @@ KEYWORD_GROUPS = {
 }
 
 MAJOR_TYPES = {"major"}
-KAGGLE_MAJOR_SEVERITY = {"Major Damage", "Total Loss"}
+# Only "Major Damage" counts as major. In the Kaggle data 61% of Major Damage claims are
+# fraud, but Total Loss claims are fraud only 13% of the time, the same as Minor Damage.
+# Grouping Total Loss with Major Damage diluted the signal (test ROC-AUC 0.65 -> see README).
+KAGGLE_MAJOR_SEVERITY = {"Major Damage"}
 
 
 def _to_amount(value) -> float:
@@ -72,9 +75,8 @@ def frame_from_kaggle(path: str) -> pd.DataFrame:
     """Map the Kaggle insurance_claims.csv onto the form's fields.
 
     total_claim_amount      -> claim_amount (times AMOUNT_SCALE)
-    incident_severity       -> is_major (Major Damage / Total Loss)
-    police_report_available == NO and witnesses == 0
-                            -> kw_no_evidence (proxy, the dataset has no free text)
+    incident_severity       -> is_major (Major Damage only, see KAGGLE_MAJOR_SEVERITY)
+    keyword features        -> 0 (the dataset has no free text; see add_keyword_prior)
     fraud_reported == Y     -> label
     """
     raw = pd.read_csv(path)
@@ -88,13 +90,10 @@ def frame_from_kaggle(path: str) -> pd.DataFrame:
     df["is_major"] = raw["incident_severity"].isin(KAGGLE_MAJOR_SEVERITY).astype(int)
     df["kw_explicit_fraud"] = 0
     df["kw_duplicate"] = 0
-    if {"police_report_available", "witnesses"} <= set(raw.columns):
-        df["kw_no_evidence"] = (
-            (raw["police_report_available"].astype(str).str.upper() == "NO")
-            & (pd.to_numeric(raw["witnesses"], errors="coerce").fillna(1) == 0)
-        ).astype(int)
-    else:
-        df["kw_no_evidence"] = 0
+    # No proxy for "no evidence": "no police report and no witnesses" is fraud 26% of the
+    # time vs 25% otherwise, so it taught the model that the phrase means nothing.
+    # The keyword prior seeds this feature instead.
+    df["kw_no_evidence"] = 0
     df["label"] = (raw["fraud_reported"].astype(str).str.upper().str.strip() == "Y").astype(int)
     df["source"] = "kaggle"
     df["weight"] = 1.0
@@ -103,9 +102,9 @@ def frame_from_kaggle(path: str) -> pd.DataFrame:
 
 def add_keyword_prior(df: pd.DataFrame, rng: np.random.Generator,
                       frac_fraud: float = 0.20, frac_legit: float = 0.02) -> pd.DataFrame:
-    """Seed the two keyword features the Kaggle data cannot teach.
+    """Seed the three keyword features the Kaggle data cannot teach.
 
-    For each of kw_explicit_fraud and kw_duplicate, copy 20% of fraud rows and 2% of
+    For each of kw_explicit_fraud, kw_duplicate and kw_no_evidence, copy 20% of fraud rows and 2% of
     legitimate rows with that flag set to 1. This encodes the assumption that such
     wording is about 10x more common in fraudulent claims. Copies are tagged
     source="prior" and never used for evaluation. Confirmed claims from Postgres
@@ -113,7 +112,7 @@ def add_keyword_prior(df: pd.DataFrame, rng: np.random.Generator,
     """
     base = df[df["source"] == "kaggle"]
     extra = []
-    for col in ("kw_explicit_fraud", "kw_duplicate"):
+    for col in ("kw_explicit_fraud", "kw_duplicate", "kw_no_evidence"):
         for label, frac in ((1, frac_fraud), (0, frac_legit)):
             pool = base[base["label"] == label]
             n = max(1, int(round(len(pool) * frac))) if len(pool) else 0
