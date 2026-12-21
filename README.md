@@ -1,5 +1,24 @@
 # Claims Fraud ML Service (XGBoost)
 
+End-to-end insurance claim fraud triage. n8n workflows send each new claim to an XGBoost model served on FastAPI, which returns a fraud score, a risk level and the reasons behind it. High-risk claims go to review, and a weekly workflow retrains the model on claims investigators have confirmed.
+
+**Stack:** Python, XGBoost, FastAPI, n8n, PostgreSQL, Docker
+
+## Results
+
+| What | Before | After |
+|---|---|---|
+| ROC-AUC (5x repeated 5-fold CV) | 0.69 | **0.78** |
+| Precision at a score of 50 | 36% | **61%** |
+| End-to-end test run | | **300 claims, zero failures** |
+
+- **The fix was a mislabelled feature, not a bigger model.** Total Loss claims were being counted as "major", but in the training data they are fraud only 13% of the time against 61% for Major Damage. Mapping only Major Damage to `is_major` took ROC-AUC from 0.69 to 0.78 (details under *Things to know*).
+- **Retraining has a guard.** A new model goes live only if its test ROC-AUC is within 0.02 of the current one, so the weekly retrain can never quietly make scoring worse. Every version is kept for rollback.
+- **The claim-tracking API is safe from SQL injection.** The lookup passes `claimId` as a query parameter, so input like `x' OR '1'='1` cannot change the query.
+- **Every score is explained.** `fraud_flags` lists the features that pushed a claim toward fraud, taken from XGBoost's SHAP contributions.
+
+## How it fits into n8n
+
 This replaces the "Code in JavaScript" node in the `Fraud detection` n8n workflow. The new "ML Fraud Scoring" node is an HTTP Request node. It sends each claim to this service and gets back the same fields the Postgres insert node already uses. No other node in the workflow has changed.
 
 ```
